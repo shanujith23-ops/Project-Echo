@@ -1,0 +1,103 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all reads/writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function memberDoc(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+
+    function hasRole(workspaceId, allowedRoles) {
+      return isWorkspaceMember(workspaceId) && memberDoc(workspaceId).data.role in allowedRoles;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+      allow list: if false;
+      allow create: if isValidId(workspaceId) && isSignedIn()
+        && request.resource.data.keys().hasAll(['name', 'createdBy', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['name', 'description', 'isDemo', 'createdBy', 'createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 80
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if isValidId(workspaceId) && hasRole(workspaceId, ['Admin', 'Manager'])
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'description']);
+      allow delete: if isValidId(workspaceId) && hasRole(workspaceId, ['Admin']);
+
+      match /members/{memberId} {
+        allow get: if isValidId(memberId) && (request.auth.uid == memberId || hasRole(workspaceId, ['Admin', 'Manager']));
+        allow list: if hasRole(workspaceId, ['Admin', 'Manager']);
+        allow create, update: if isValidId(memberId) && hasRole(workspaceId, ['Admin'])
+          && request.resource.data.keys().hasAll(['uid', 'role', 'updatedAt'])
+          && request.resource.data.keys().hasOnly(['uid', 'role', 'displayName', 'updatedAt'])
+          && request.resource.data.role in ['Admin', 'Manager', 'Member', 'Viewer']
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isValidId(memberId) && hasRole(workspaceId, ['Admin']);
+      }
+
+      match /documents/{docId} {
+        allow get: if isValidId(docId) && isWorkspaceMember(workspaceId)
+          && (!resource.data.restricted || hasRole(workspaceId, ['Admin', 'Manager', 'Member']));
+        allow list: if isWorkspaceMember(workspaceId)
+          && (!resource.data.restricted || hasRole(workspaceId, ['Admin', 'Manager', 'Member']));
+        allow create: if isValidId(docId) && hasRole(workspaceId, ['Admin', 'Manager', 'Member'])
+          && request.resource.data.keys().hasAll(['workspaceId', 'title', 'project', 'restricted', 'createdAt'])
+          && request.resource.data.workspaceId == workspaceId
+          && request.resource.data.title is string && request.resource.data.title.size() <= 200
+          && request.resource.data.createdAt == request.time;
+        allow update: if isValidId(docId) && hasRole(workspaceId, ['Admin', 'Manager'])
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['retrievalCount', 'status']);
+        allow delete: if isValidId(docId) && hasRole(workspaceId, ['Admin', 'Manager']);
+      }
+
+      match /chunks/{chunkId} {
+        allow get, list: if isWorkspaceMember(workspaceId)
+          && (!resource.data.restricted || hasRole(workspaceId, ['Admin', 'Manager', 'Member']));
+        allow create: if isValidId(chunkId) && hasRole(workspaceId, ['Admin', 'Manager', 'Member'])
+          && request.resource.data.workspaceId == workspaceId;
+        allow update: if false;
+        allow delete: if isValidId(chunkId) && hasRole(workspaceId, ['Admin', 'Manager']);
+      }
+
+      match /consequences/{recordId} {
+        allow get, list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(recordId) && hasRole(workspaceId, ['Admin', 'Manager', 'Member'])
+          && request.resource.data.workspaceId == workspaceId
+          && !('outcome' in request.resource.data);
+        allow update: if isValidId(recordId) && (
+          hasRole(workspaceId, ['Admin', 'Manager']) ||
+          (hasRole(workspaceId, ['Member']) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lifecycleStage', 'updatedAt']))
+        );
+        allow delete: if isValidId(recordId) && hasRole(workspaceId, ['Admin']);
+      }
+
+      match /{subcollection}/{itemId} {
+        allow get, list: if isWorkspaceMember(workspaceId)
+          && subcollection in ['entities', 'conflicts', 'unmadeDecisions', 'resurrectionItems', 'regretAssessments', 'insights', 'evalRuns'];
+        allow create, update: if isValidId(itemId) && hasRole(workspaceId, ['Admin', 'Manager', 'Member'])
+          && subcollection in ['entities', 'conflicts', 'unmadeDecisions', 'resurrectionItems', 'regretAssessments', 'insights', 'evalRuns']
+          && request.resource.data.workspaceId == workspaceId;
+        allow delete: if isValidId(itemId) && hasRole(workspaceId, ['Admin', 'Manager'])
+          && subcollection in ['entities', 'conflicts', 'unmadeDecisions', 'resurrectionItems', 'regretAssessments', 'insights', 'evalRuns'];
+      }
+    }
+  }
+}
